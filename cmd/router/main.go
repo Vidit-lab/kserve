@@ -212,8 +212,24 @@ func timeTrack(start time.Time, nodeOrStep string, name string) {
 }
 
 type EnsembleStepOutput struct {
-	StepResponse   map[string]interface{}
-	StepStatusCode int
+	// StepResponse is the step's decoded JSON body, or the body as a string
+	// when it is not JSON.
+	StepResponse interface{}
+	// StepRawResponse is the step's body as received.
+	StepRawResponse []byte
+	StepStatusCode  int
+}
+
+// decodeEnsembleStepResponse decodes a step's body for the merged ensemble
+// response. A body that is not JSON, such as the plain-text error a gateway
+// sends when a model is unavailable, is kept as a string so that it does not
+// fail the whole ensemble.
+func decodeEnsembleStepResponse(body []byte) interface{} {
+	var decoded interface{}
+	if err := json.Unmarshal(body, &decoded); err == nil {
+		return decoded
+	}
+	return string(body)
 }
 
 // See if reviewer suggests a better name for this function
@@ -279,17 +295,15 @@ func routeStep(nodeName string, graph v1alpha1.InferenceGraphSpec, input []byte,
 			ensembleRes[i] = resultChan
 			go func() {
 				output, statusCode, err := executeStep(step, graph, input, headers)
-				if err == nil {
-					var res map[string]interface{}
-					if err = json.Unmarshal(output, &res); err == nil {
-						resultChan <- EnsembleStepOutput{
-							StepResponse:   res,
-							StepStatusCode: statusCode,
-						}
-						return
-					}
+				if err != nil {
+					errChan <- err
+					return
 				}
-				errChan <- err
+				resultChan <- EnsembleStepOutput{
+					StepResponse:    decodeEnsembleStepResponse(output),
+					StepRawResponse: output,
+					StepStatusCode:  statusCode,
+				}
 			}()
 		}
 		// merge responses from parallel steps
@@ -304,8 +318,8 @@ func routeStep(nodeName string, graph v1alpha1.InferenceGraphSpec, input []byte,
 			case ensembleStepOutput = <-resultChan:
 				if !isSuccessFul(ensembleStepOutput.StepStatusCode) && currentNode.Steps[i].Dependency == v1alpha1.Hard {
 					log.Info("This step is a hard dependency and it is unsuccessful", "stepName", currentNode.Steps[i].StepName, "statusCode", ensembleStepOutput.StepStatusCode)
-					stepResponse, _ := json.Marshal(ensembleStepOutput.StepResponse) // TODO check if you need err handling for Marshalling
-					return stepResponse, ensembleStepOutput.StepStatusCode, nil      // First failed hard dependency will decide the response and response code for ensemble node
+					// First failed hard dependency will decide the response and response code for ensemble node
+					return ensembleStepOutput.StepRawResponse, ensembleStepOutput.StepStatusCode, nil
 				} else {
 					response[key] = ensembleStepOutput.StepResponse
 				}
