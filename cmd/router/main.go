@@ -148,13 +148,9 @@ func callService(serviceUrl string, input []byte, headers http.Header) ([]byte, 
 		req.Header.Add("Content-Type", "application/json")
 	}
 
-	var client *http.Client
-	if routerTimeouts == nil || routerTimeouts.ServiceClient == nil {
-		client = http.DefaultClient
-	} else {
-		client = &http.Client{
-			Timeout: time.Duration(*routerTimeouts.ServiceClient) * time.Second,
-		}
+	client := &http.Client{Transport: stepTransport}
+	if routerTimeouts != nil && routerTimeouts.ServiceClient != nil {
+		client.Timeout = time.Duration(*routerTimeouts.ServiceClient) * time.Second
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -176,6 +172,23 @@ func callService(serviceUrl string, input []byte, headers http.Header) ([]byte, 
 		log.Error(err, "Error while reading the response")
 	}
 	return body, resp.StatusCode, err
+}
+
+// stepIdleConnsPerHost is how many idle connections the router keeps open to
+// each step. Go's default of 2 is too low for a router: every concurrent call
+// beyond it opens a new TCP (and TLS) connection to the model and closes it
+// afterwards, which adds latency and fills the pod with TIME_WAIT sockets.
+const stepIdleConnsPerHost = 256
+
+// stepTransport is shared by all step calls so that connections to the steps
+// are pooled and reused across requests.
+var stepTransport = newStepTransport()
+
+func newStepTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.MaxIdleConns = 0 // no global limit; the per-host limit applies
+	transport.MaxIdleConnsPerHost = stepIdleConnsPerHost
+	return transport
 }
 
 func pickupRoute(routes []v1alpha1.InferenceStep) *v1alpha1.InferenceStep {
