@@ -20,6 +20,7 @@ from unittest.mock import Mock
 
 import pytest
 from kserve import Model, ModelRepository, ModelServer, model_server
+from kserve.utils.inference_client_factory import InferenceClientFactory
 
 UNKNOWN_MODEL_TYPE_ERR_MESSAGE = "Unknown model collection type"
 
@@ -224,3 +225,53 @@ async def test_model_server_stop_unloads_models_when_server_stop_fails():
     server.stop(signal.SIGTERM)
     await _wait_until(lambda: "model stopped" in events)
     assert events == ["model stopped"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("server_attr", ["_rest_multiprocess_server", "_grpc_server"])
+async def test_model_server_stop_closes_clients_after_drain(server_attr, monkeypatch):
+    events = []
+    drain = asyncio.Event()
+
+    async def close(self):
+        events.append("clients closed")
+
+    monkeypatch.setattr(InferenceClientFactory, "close", close)
+    server = ModelServer(registered_models=ModelRepository())
+    server.register_model(_RecordingModel("test-model", events))
+    setattr(server, server_attr, _DrainingServer(events, drain))
+
+    server.stop(signal.SIGTERM)
+    await asyncio.sleep(0.1)
+    # In-flight transformer requests still call the predictor through these
+    # clients while the server drains.
+    assert events == ["drain started"]
+
+    drain.set()
+    await _wait_until(lambda: "clients closed" in events)
+    assert events == [
+        "drain started",
+        "drain finished",
+        "model stopped",
+        "clients closed",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_model_server_stop_closes_clients_when_server_stop_fails(monkeypatch):
+    events = []
+
+    async def close(self):
+        events.append("clients closed")
+
+    class FailingGRPCServer:
+        async def stop(self, sig):
+            raise RuntimeError("grpc stop failed")
+
+    monkeypatch.setattr(InferenceClientFactory, "close", close)
+    server = ModelServer(registered_models=ModelRepository())
+    server._grpc_server = FailingGRPCServer()
+
+    server.stop(signal.SIGTERM)
+    await _wait_until(lambda: "clients closed" in events)
+    assert events == ["clients closed"]

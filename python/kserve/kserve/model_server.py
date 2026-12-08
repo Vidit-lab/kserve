@@ -431,7 +431,6 @@ class ModelServer:
 
         async def shutdown():
             try:
-                await InferenceClientFactory().close()
                 logger.info("Stopping the model server")
                 if self._rest_multiprocess_server:
                     logger.info("Stopping the rest server")
@@ -443,8 +442,14 @@ class ModelServer:
                 # Unload only after the servers have drained, so in-flight
                 # requests don't run against a stopped model or engine. Unload
                 # even if a server failed to stop.
-                for model_name in list(self.registered_models.get_models().keys()):
-                    self.registered_models.unload(model_name)
+                try:
+                    for model_name in list(self.registered_models.get_models().keys()):
+                        self.registered_models.unload(model_name)
+                finally:
+                    # Close the predictor clients last: a transformer's in-flight
+                    # requests call the predictor through them until the
+                    # servers have drained.
+                    await InferenceClientFactory().close()
 
         asyncio.create_task(shutdown())
 
